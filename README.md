@@ -8,58 +8,52 @@ tuk-tuk tours. Intended to be served at **https://services.residentas.com**.
 
 ## Architecture
 
-This app is the **public interface only**. Guest Services
-(`residentas-guest-services-test`) remains the source of truth:
+This app is the production source of truth for the public Guest Services
+booking and payment flow:
 
 | Concern | Owner |
 | --- | --- |
 | Public booking UI, service/property selection, client validation | **residentas-services** (this app) |
-| Server-side re-validation of submitted form data | **residentas-services** (`/api/booking`) |
-| Authoritative pricing | Guest Services |
-| Stripe Checkout session creation + Stripe account routing | Guest Services |
-| Booking persistence, webhooks, payment reconciliation, audit trail | Guest Services |
+| Public quote API and authoritative pricing table | **residentas-services** (`/api/quote`, `lib/pricing.ts`) |
+| Stripe Checkout session creation and account routing | **residentas-services** (`/api/checkout/create-session`) |
+| Stripe webhook processing and paid booking persistence | **residentas-services** (`/api/stripe/webhook/*`) |
+| Supabase booking source data and operational audit writes | **residentas-services** via server-only service role |
+| Internal staff UI | **residentas-central-hub** via authenticated internal API |
 
-This application deliberately holds **no** Stripe secret, **no** Supabase
-service-role key and **no** internal staff API token. The browser never calls a
-bearer-protected internal endpoint.
+Central Hub must never connect directly to the Guest Services booking tables. It
+reads and writes operational data only through this app's authenticated internal
+API under `/api/internal/guest-services/*`.
+
+The browser never calls a bearer-protected internal endpoint. Stripe secrets,
+webhook secrets, Supabase service-role keys and the Guest Services internal API
+token are all server-only.
 
 ## Checkout
 
 Checkout is connected, server-mediated end to end:
 
 ```
-browser → POST /api/checkout (this app, same origin)
-        → POST /api/checkout/create-session (Guest Services, server-to-server)
+browser → GET /api/quote (this app, same origin)
+browser → POST /api/checkout/create-session (this app, same origin)
         → Stripe Checkout URL
 browser → Stripe → /success or /cancel (this app)
+Stripe  → /api/stripe/webhook/rmi or /api/stripe/webhook/activos-reais
+        → Supabase bookings + booking_events
+Hub     → /api/internal/guest-services/* (bearer-authenticated)
 ```
 
-Guest Services remains the **sole** creator of Stripe sessions. It re-validates
-the booking, recomputes the authoritative price, picks the Stripe account and
-generates the booking reference. The estimate shown in the form is never sent as
-authoritative pricing.
+The checkout route re-validates the booking, recomputes the authoritative price,
+picks the Stripe account and generates the booking reference. The estimate shown
+in the form is never accepted as authoritative pricing.
 
-The proxy rebuilds the upstream request from an explicit allowlist of booking
-fields, so return URLs, account keys, Stripe ids, quote totals and price or
-currency overrides can never be injected by a caller. It stamps
-`checkoutSource: "residentas-services"` itself.
-
-**Return destinations are server-controlled.** The browser names a destination,
-never a URL; Guest Services maps it to a configured origin and literal paths, so
-an open redirect is structurally impossible. An unknown or unconfigured
-destination falls back to the legacy `/book` pages.
+**Return destinations are server-controlled.** `NEXT_PUBLIC_SITE_URL` must be a
+bare `https://` production origin. Checkout refuses to start when production
+return URLs are misconfigured rather than taking a payment that cannot return the
+guest safely.
 
 ## Environment variables
 
 See `.env.local.example` — names only, never real values.
-
-Guest Services additionally needs **`RESIDENTAS_SERVICES_URL`** (server-only) set
-to this app's origin, or checkout started here will return the guest to the
-legacy `/book` pages. Guest Services has no `.env.local.example`, so the name is
-recorded here.
-
-The original Guest Services `/book` route remains fully functional and is the
-live booking path / rollback surface.
 
 ## Local setup
 

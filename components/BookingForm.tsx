@@ -21,7 +21,6 @@ import {
   type Direction,
   type ServiceType,
 } from "@/lib/catalog";
-import { computePriceEuros } from "@/lib/pricing";
 import {
   EMPTY_BOOKING,
   isValid,
@@ -573,12 +572,13 @@ export default function BookingForm() {
                   </span>
                   <span className="pax-prices">
                     {DIRECTIONS.map((option) => {
-                      const price = computePriceEuros({ service: "transfer", pax: count, direction: option });
                       const isActive = values.pax === count && direction === option;
                       return (
                         <span className="pax-row" key={option}>
                           <span>{directionShort(option)}</span>
-                          <span className={`pax-val ${isActive ? "active-price" : ""}`}>{price}€</span>
+                          <span className={`pax-val ${isActive ? "active-price" : ""}`}>
+                            {isActive ? "Selected" : "Quote"}
+                          </span>
                         </span>
                       );
                     })}

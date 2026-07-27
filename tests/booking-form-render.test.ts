@@ -110,13 +110,14 @@ test("the form exposes a submit control", () => {
 
 // --- safety: nothing sensitive reaches the browser bundle ---
 
-test("passenger price cards render from the approved reference design", () => {
+test("passenger cards render without bundled price amounts", () => {
   const html = render();
 
   expect(html).toContain("Passenger count");
   expect(html).toContain("2 PAX");
   expect(html).toContain("Airport → Apt");
-  expect(html).toContain("35€");
+  expect(html).toContain("Quote");
+  expect(html).not.toContain("35€");
   expect(html).toContain("Good to know");
 });
 

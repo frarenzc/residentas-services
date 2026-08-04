@@ -2,6 +2,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 
 import { buildInitialLedgerEntries } from '@/lib/finance/ledger';
 import { calculateTransferMoneyBreakdown } from '@/lib/finance/money';
+import { resolvePartner } from '@/lib/finance/partner-resolution';
 
 export type PaidBookingFinanceInput = {
   bookingRef: string;
@@ -30,6 +31,13 @@ export type FinanceRecordResult = {
   snapshotId: string;
   snapshotCreated: boolean;
   ledgerEntriesCreated: number;
+  // Phase 6 wiring: exposed so the caller can create the partner payable and
+  // enqueue the guest invoice event without re-resolving or re-reading.
+  partnerId: string;
+  bookingRef: string;
+  currency: string;
+  grossAmountMinor: number;
+  commissionAmountMinor: number;
 };
 
 function requireValue(value: string | null | undefined, label: string): string {
@@ -48,7 +56,26 @@ export async function recordInitialFinanceForPaidBooking(
   const paymentIntentId = requireValue(input.paymentIntentId, 'paymentIntentId');
   const paidAt = requireValue(input.paidAt, 'paidAt');
   const sourceEventId = requireValue(input.sourceEventId, 'sourceEventId');
-  const breakdown = calculateTransferMoneyBreakdown(input.grossAmountMinor, input.currency);
+
+  // Phase 5.1 Slice 3: resolve the partner from the trusted booking context and
+  // read the commission rate from configuration. This is only reached on the
+  // finance-enabled path; a missing/ambiguous/inactive partner throws so Stripe
+  // retries rather than silently persisting a wrong rate. Checkout and Stripe
+  // account routing are untouched.
+  const hotel = input.metadata && typeof input.metadata.hotel === 'string' ? input.metadata.hotel : null;
+  const resolution = await resolvePartner(supabase, {
+    propertyCode: input.propertyCode,
+    serviceType: input.serviceType,
+    stripeAccountKey: input.stripeAccountKey,
+    hotel,
+    now: input.paidAt,
+  });
+
+  const breakdown = calculateTransferMoneyBreakdown(
+    input.grossAmountMinor,
+    input.currency,
+    resolution.commissionBps,
+  );
 
   const snapshot = {
     booking_ref: bookingRef,
@@ -64,14 +91,18 @@ export async function recordInitialFinanceForPaidBooking(
     partner_amount_minor: breakdown.partnerAmountMinor,
     service_type: input.serviceType,
     property_code: input.propertyCode,
-    partner_id: null,
+    partner_id: resolution.partner.id,
     payment_status: input.paymentStatus,
     paid_at: paidAt,
     is_test: input.isTest,
     source_event_id: sourceEventId,
     metadata: {
       ...(input.metadata ?? {}),
-      financeSlice: '5.1-slice-2',
+      financeSlice: '5.1-slice-3',
+      partnerId: resolution.partner.id,
+      partnerCode: resolution.partner.partner_code,
+      commissionRateBps: resolution.commissionBps,
+      commissionSource: resolution.commissionSource,
     },
   };
 
@@ -86,6 +117,8 @@ export async function recordInitialFinanceForPaidBooking(
     grossAmountMinor: breakdown.grossAmountMinor,
     commissionAmountMinor: breakdown.commissionAmountMinor,
     partnerAmountMinor: breakdown.partnerAmountMinor,
+    partnerId: resolution.partner.id,
+    commissionRateBps: resolution.commissionBps,
   });
 
   const { data, error } = await supabase.rpc('record_initial_finance_records', {
@@ -106,6 +139,11 @@ export async function recordInitialFinanceForPaidBooking(
     snapshotId: row.snapshot_id,
     snapshotCreated: Boolean(row.snapshot_created),
     ledgerEntriesCreated: Number(row.ledger_entries_created ?? 0),
+    partnerId: resolution.partner.id,
+    bookingRef,
+    currency: breakdown.currency,
+    grossAmountMinor: breakdown.grossAmountMinor,
+    commissionAmountMinor: breakdown.commissionAmountMinor,
   };
 }
 

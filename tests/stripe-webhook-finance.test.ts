@@ -26,9 +26,32 @@ const recordInitialFinanceForPaidBooking = vi.fn(async (client: unknown, input: 
     snapshotId: "snap_123",
     snapshotCreated: true,
     ledgerEntriesCreated: 3,
+    partnerId: "partner_default",
+    bookingRef: "RES-FIN123",
+    currency: "EUR",
+    grossAmountMinor: 5500,
+    commissionAmountMinor: 1100,
   };
 });
 vi.mock("@/lib/finance/snapshots", () => ({ recordInitialFinanceForPaidBooking }));
+
+const createPayableForSnapshot = vi.fn(async (client: unknown, input: Record<string, unknown>) => {
+  void client;
+  void input;
+  return { payableId: "pay_123", payableCreated: true, eventCreated: true, status: "pending" };
+});
+vi.mock("@/lib/finance/payables", () => ({ createPayableForSnapshot }));
+
+const enqueueGuestInvoice = vi.fn(async (client: unknown, input: Record<string, unknown>) => {
+  void client;
+  void input;
+  return { skipped: true as const, reason: "events disabled" };
+});
+vi.mock("@/lib/finance/invoice-events", () => ({
+  enqueueGuestInvoice,
+  enqueueGuestCreditNote: vi.fn(async () => ({ skipped: true, reason: "events disabled" })),
+  enqueueCommissionInvoice: vi.fn(async () => ({ skipped: true, reason: "events disabled" })),
+}));
 
 type ClaimResult =
   | { kind: "claimed"; id: string }
@@ -131,7 +154,14 @@ beforeEach(() => {
     snapshotId: "snap_123",
     snapshotCreated: true,
     ledgerEntriesCreated: 3,
+    partnerId: "partner_default",
+    bookingRef: "RES-FIN123",
+    currency: "EUR",
+    grossAmountMinor: 5500,
+    commissionAmountMinor: 1100,
   });
+  createPayableForSnapshot.mockClear();
+  enqueueGuestInvoice.mockClear();
   claimStripeEvent.mockResolvedValue({ kind: "claimed", id: "stripe_event_row_123" });
   vi.stubEnv("FINANCE_LEDGER_ENABLED", "true");
   vi.stubEnv("STRIPE_WEBHOOK_SECRET_RMI", "whsec_placeholder");
@@ -147,6 +177,14 @@ test("paid webhook creates booking finance records and marks the Stripe event pr
   expect(response.status).toBe(200);
   expect(inserted.some((row) => row.table === "bookings")).toBe(true);
   expect(recordInitialFinanceForPaidBooking).toHaveBeenCalledTimes(1);
+  // Phase 6: payment success also creates the partner payable (idempotent).
+  expect(createPayableForSnapshot).toHaveBeenCalledTimes(1);
+  expect(createPayableForSnapshot.mock.calls[0]![1]).toMatchObject({
+    financialSnapshotId: "snap_123",
+    partnerId: "partner_default",
+    grossAmountMinor: 5500,
+    commissionAmountMinor: 1100,
+  });
   expect(recordInitialFinanceForPaidBooking.mock.calls[0]![1]).toMatchObject({
     bookingRef: "RES-FIN123",
     stripeAccountKey: "rmi",
@@ -157,6 +195,23 @@ test("paid webhook creates booking finance records and marks the Stripe event pr
     isTest: true,
   });
   expect(markStripeEventProcessed).toHaveBeenCalledWith(expect.anything(), "stripe_event_row_123");
+});
+
+test("payment success drives the full chain: snapshot → ledger → payable → guest invoice event", async () => {
+  const response = await handleStripeWebhook(request(), "rmi");
+
+  expect(response.status).toBe(200);
+  // snapshot + ledger
+  expect(recordInitialFinanceForPaidBooking).toHaveBeenCalledTimes(1);
+  // partner payable
+  expect(createPayableForSnapshot).toHaveBeenCalledTimes(1);
+  // guest invoice event (enqueue invoked; it internally no-ops while the flag is off)
+  expect(enqueueGuestInvoice).toHaveBeenCalledTimes(1);
+  expect(enqueueGuestInvoice.mock.calls[0]![1]).toMatchObject({
+    financialSnapshotId: "snap_123",
+    amountMinor: 5500,
+    currency: "EUR",
+  });
 });
 
 test("already processed Stripe events do not duplicate bookings or finance records", async () => {

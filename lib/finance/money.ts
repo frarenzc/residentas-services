@@ -1,11 +1,20 @@
+// The historical default commission (20%). Phase 5.1 Slice 3 moved this out of
+// the calculation path — it now only documents the value seeded as the default
+// partner's `default_commission_bps`. Runtime rates come from partner resolution.
 export const TRANSFER_COMMISSION_RATE_BPS = 2000;
 
 export type MoneyBreakdown = {
   currency: string;
   grossAmountMinor: number;
   commissionRateBps: number;
+  // Residentas commission RECEIVABLE from the partner (a separate document/movement).
   commissionAmountMinor: number;
+  // Phase 4B: supplier payable = the FULL gross service value Residentas owes the
+  // partner. Commission is NOT subtracted here. Keeps the historical column name
+  // `partner_amount_minor`, whose meaning is now "supplier payable".
   partnerAmountMinor: number;
+  // Derived REPORTING figure only (gross − commission). Never the supplier payable.
+  netPositionMinor: number;
 };
 
 export function normalizeCurrency(currency: string | null | undefined): string {
@@ -36,43 +45,54 @@ export function calculateCommissionMinor(grossAmountMinor: number, commissionRat
   return Math.floor((gross * commissionRateBps + 5000) / 10000);
 }
 
-export function calculatePartnerAmountMinor(grossAmountMinor: number, commissionAmountMinor: number): number {
-  const gross = trustedStripeAmount(grossAmountMinor);
-  if (!Number.isInteger(commissionAmountMinor) || commissionAmountMinor < 0) {
-    throw new Error('Commission amount must be a non-negative integer.');
-  }
-  if (commissionAmountMinor > gross) {
-    throw new Error('Commission amount cannot exceed gross amount.');
-  }
-  return gross - commissionAmountMinor;
+/**
+ * Phase 4B supplier-payable model: the amount Residentas owes the partner is the
+ * FULL gross service value. Commission is billed to the partner separately and is
+ * never subtracted from the payable.
+ */
+export function calculateSupplierPayableMinor(grossAmountMinor: number): number {
+  return trustedStripeAmount(grossAmountMinor);
 }
 
-export function assertAccountingEquation(
+/**
+ * Validate the supplier-payable model. Commission is a separate receivable
+ * (0 ≤ commission ≤ gross); the supplier payable equals the full gross. This
+ * replaces the old net-payout equation (gross = commission + partner), which no
+ * longer holds because commission is not deducted from the payable.
+ */
+export function assertSupplierPayableModel(
   grossAmountMinor: number,
   commissionAmountMinor: number,
-  partnerAmountMinor: number,
+  supplierPayableMinor: number,
 ): void {
-  for (const amount of [grossAmountMinor, commissionAmountMinor, partnerAmountMinor]) {
+  for (const amount of [grossAmountMinor, commissionAmountMinor, supplierPayableMinor]) {
     if (!Number.isInteger(amount) || amount < 0) {
       throw new Error('Finance amounts must be non-negative integer minor units.');
     }
   }
-  if (grossAmountMinor !== commissionAmountMinor + partnerAmountMinor) {
-    throw new Error('Invalid accounting equation: gross must equal commission plus partner payable.');
+  if (commissionAmountMinor > grossAmountMinor) {
+    throw new Error('Commission receivable cannot exceed the gross service value.');
+  }
+  if (supplierPayableMinor !== grossAmountMinor) {
+    throw new Error('Supplier payable must equal the full gross service value.');
   }
 }
 
 export function calculateTransferMoneyBreakdown(
   grossAmountMinor: number,
   currency: string,
-  commissionRateBps = TRANSFER_COMMISSION_RATE_BPS,
+  // Phase 5.1 Slice 3: the commission rate is no longer defaulted here — callers
+  // must supply the rate resolved from the partner configuration, so this pure
+  // calculator can never silently assume the historical 20%.
+  commissionRateBps: number,
 ): MoneyBreakdown {
   const gross = trustedStripeAmount(grossAmountMinor);
   const normalizedCurrency = normalizeCurrency(currency);
   const commissionAmountMinor = calculateCommissionMinor(gross, commissionRateBps);
-  const partnerAmountMinor = calculatePartnerAmountMinor(gross, commissionAmountMinor);
+  // Phase 4B: supplier payable is the full gross; commission is a separate receivable.
+  const partnerAmountMinor = calculateSupplierPayableMinor(gross);
 
-  assertAccountingEquation(gross, commissionAmountMinor, partnerAmountMinor);
+  assertSupplierPayableModel(gross, commissionAmountMinor, partnerAmountMinor);
 
   return {
     currency: normalizedCurrency,
@@ -80,5 +100,6 @@ export function calculateTransferMoneyBreakdown(
     commissionRateBps,
     commissionAmountMinor,
     partnerAmountMinor,
+    netPositionMinor: gross - commissionAmountMinor,
   };
 }

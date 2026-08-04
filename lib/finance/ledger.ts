@@ -34,6 +34,7 @@ type BuildInitialLedgerEntriesArgs = {
   commissionAmountMinor: number;
   partnerAmountMinor: number;
   partnerId?: string | null;
+  commissionRateBps: number;
   snapshotVersion?: number;
 };
 
@@ -81,7 +82,7 @@ export function buildInitialLedgerEntries(args: BuildInitialLedgerEntriesArgs): 
         'commission_recognized',
         snapshotVersion,
       ),
-      metadata: { rateBps: 2000 },
+      metadata: { rateBps: args.commissionRateBps },
     },
     {
       ...base,

@@ -2,6 +2,9 @@ import { NextRequest, NextResponse } from 'next/server';
 import type Stripe from 'stripe';
 
 import { isFinanceLedgerEnabled } from '@/lib/finance/config';
+import { enqueueGuestInvoice } from '@/lib/finance/invoice-events';
+import { createPayableForSnapshot } from '@/lib/finance/payables';
+import { handleRefundEvent } from '@/lib/finance/refunds';
 import { recordInitialFinanceForPaidBooking } from '@/lib/finance/snapshots';
 import {
   claimStripeEvent,
@@ -116,7 +119,7 @@ async function readPaidBooking(bookingRef: string) {
   return supabaseAdmin
     .from('bookings')
     .select(
-      'ref,type,property_code,payment_status,payment_currency,payment_amount,paid_at,stripe_checkout_session_id,stripe_payment_intent_id,stripe_account_key',
+      'ref,type,guest,email,phone,hotel,arrival,departure,arrivalTime,pickupTime,property_code,payment_status,payment_currency,payment_amount,paid_at,stripe_checkout_session_id,stripe_payment_intent_id,stripe_account_key',
     )
     .eq('ref', bookingRef)
     .maybeSingle();
@@ -168,6 +171,14 @@ async function processFinanceForSession(
   const booking = bookingResult.data as {
     ref: string;
     type: string | null;
+    guest: string | null;
+    email: string | null;
+    phone: string | null;
+    hotel: string | null;
+    arrival: string | null;
+    departure: string | null;
+    arrivalTime: string | null;
+    pickupTime: string | null;
     property_code: string | null;
     payment_status: string | null;
     payment_currency: string | null;
@@ -204,6 +215,65 @@ async function processFinanceForSession(
     snapshotId: result.snapshotId,
     ledgerEntriesCreated: result.ledgerEntriesCreated,
   });
+
+  // Phase 6 — Payment Success → Snapshot → Ledger → Partner Payable.
+  // Idempotent; a retry resolves the existing payable. Booking completion is
+  // unknown from booking data, so the payable is created in a documented
+  // pending state (Slice 4 policy).
+  const payable = await createPayableForSnapshot(getSupabaseAdmin(), {
+    financialSnapshotId: result.snapshotId,
+    partnerId: result.partnerId,
+    bookingRef: result.bookingRef,
+    currency: result.currency,
+    grossAmountMinor: result.grossAmountMinor,
+    commissionAmountMinor: result.commissionAmountMinor,
+    paymentStatus: booking.payment_status ?? 'paid',
+    bookingStatus: null,
+    partnerActive: true,
+    now: booking.paid_at ?? new Date().toISOString(),
+  });
+  stripeLog('partner_payable_recorded', {
+    stripeEventId: event.id,
+    bookingRef: ref,
+    payableId: payable.payableId,
+    payableCreated: payable.payableCreated,
+    status: payable.status,
+  });
+
+  // Guest payment → InvoiceExpress guest invoice event. Flag-gated
+  // (INVOICEEXPRESS_EVENTS_ENABLED, default off) and best-effort: a queue hiccup
+  // must never fail an already-recorded payment.
+  try {
+    const enqueued = await enqueueGuestInvoice(getSupabaseAdmin(), {
+      financialSnapshotId: result.snapshotId,
+      bookingRef: result.bookingRef,
+      amountMinor: result.grossAmountMinor,
+      currency: result.currency,
+      customer: {
+        name: booking.guest,
+        email: booking.email,
+        phone: booking.phone,
+        taxNumber: null,
+      },
+      service: {
+        serviceType: booking.type,
+        property: booking.hotel,
+        propertyCode: booking.property_code,
+        serviceDate: booking.arrival ?? booking.departure,
+        serviceTime: booking.arrivalTime ?? booking.pickupTime,
+      },
+      metadata: {
+        stripeAccountKey: booking.stripe_account_key ?? accountKey,
+        checkoutSessionId: booking.stripe_checkout_session_id ?? session.id,
+        paymentIntentId: booking.stripe_payment_intent_id ?? paymentIntentId,
+      },
+    });
+    if (!enqueued.skipped) {
+      stripeLog('guest_invoice_event_enqueued', { stripeEventId: event.id, eventId: enqueued.eventId });
+    }
+  } catch (error) {
+    stripeWarn('guest_invoice_event_enqueue_failed', { stripeEventId: event.id, reason: errorMessage(error) });
+  }
 }
 
 export async function handleStripeWebhook(
@@ -260,6 +330,32 @@ export async function handleStripeWebhook(
     if (claim.kind === 'in_progress') {
       stripeLog('duplicate_event_processing', { stripeEventId: event.id, accountKey });
       return NextResponse.json({ received: true, duplicate: true, processing: true });
+    }
+  }
+
+  // Phase 5.1 Slice 6: refund accounting (finance-gated, deduped by claim).
+  // Effects are append-only; the original snapshot and ledger are never altered.
+  const REFUND_EVENT_TYPES = new Set(['charge.refunded', 'refund.created', 'refund.updated']);
+  if (financeEnabled && claim?.kind === 'claimed' && REFUND_EVENT_TYPES.has(event.type)) {
+    try {
+      const outcome = await handleRefundEvent(getSupabaseAdmin(), event, accountKey);
+      if (outcome.ignored) {
+        await markStripeEventIgnored(getSupabaseAdmin(), claim.id, outcome.reason);
+        return NextResponse.json({ received: true, ignored: outcome.reason });
+      }
+      await markStripeEventProcessed(getSupabaseAdmin(), claim.id);
+      stripeLog('refund_recorded', {
+        stripeEventId: event.id,
+        refundId: outcome.refundId,
+        refundCreated: outcome.refundCreated,
+        accountKey,
+      });
+      return NextResponse.json({ received: true, refund: outcome.refundId, account: accountKey });
+    } catch (error) {
+      const reason = errorMessage(error);
+      console.error('Refund processing failed', reason);
+      await markFailedIfClaimed(claim, reason);
+      return NextResponse.json({ error: 'Refund processing failed' }, { status: 500 });
     }
   }
 

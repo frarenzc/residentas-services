@@ -7,13 +7,61 @@ type FinanceRpcArgs = {
   p_ledger_entries: Array<{ event_type: string }>;
 };
 
-function supabaseRpc(result = { snapshot_id: "snap_123", snapshot_created: true, ledger_entries_created: 3 }) {
+// The seeded default partner + catch-all mapping (mirrors the Slice 3 migration
+// seed). Every context resolves here at 2000 bps, so the numeric expectations
+// below are identical to Slice 2 behavior.
+const DEFAULT_PARTNER = {
+  id: "partner_default",
+  partner_code: "residentas-default",
+  legal_name: "Residentas (default partner)",
+  display_name: "Residentas",
+  active: true,
+  default_commission_bps: 2000,
+  stripe_account_key: null,
+  metadata: null,
+};
+const CATCH_ALL_MAPPING = {
+  id: "map_default",
+  partner_id: "partner_default",
+  property_code: null,
+  hotel: null,
+  service_type: null,
+  stripe_account_key: null,
+  priority: 1000,
+  active: true,
+  valid_from: null,
+  valid_until: null,
+};
+
+function financeClient(options?: {
+  rpcResult?: { snapshot_id: string; snapshot_created: boolean; ledger_entries_created: number };
+  rpcError?: { message: string };
+  partners?: unknown[];
+  mappings?: unknown[];
+}) {
+  const rpcResult = options?.rpcResult ?? {
+    snapshot_id: "snap_123",
+    snapshot_created: true,
+    ledger_entries_created: 3,
+  };
+  const partners = options?.partners ?? [DEFAULT_PARTNER];
+  const mappings = options?.mappings ?? [CATCH_ALL_MAPPING];
+
   const rpc = vi.fn(async (name: string, args: FinanceRpcArgs) => {
     void name;
     void args;
-    return { data: [result], error: null };
+    return options?.rpcError ? { data: null, error: options.rpcError } : { data: [rpcResult], error: null };
   });
-  return { client: { rpc }, rpc };
+
+  const from = vi.fn((table: string) => ({
+    select: async () => {
+      if (table === "finance_partners") return { data: partners, error: null };
+      if (table === "finance_partner_mappings") return { data: mappings, error: null };
+      return { data: [], error: null };
+    },
+  }));
+
+  return { client: { rpc, from }, rpc, from };
 }
 
 const INPUT = {
@@ -33,7 +81,7 @@ const INPUT = {
 };
 
 test("records one snapshot and exactly three initial ledger entries", async () => {
-  const { client, rpc } = supabaseRpc();
+  const { client, rpc } = financeClient();
 
   const result = await recordInitialFinanceForPaidBooking(client as never, INPUT);
 
@@ -41,6 +89,11 @@ test("records one snapshot and exactly three initial ledger entries", async () =
     snapshotId: "snap_123",
     snapshotCreated: true,
     ledgerEntriesCreated: 3,
+    partnerId: "partner_default",
+    bookingRef: "RES-FIN123",
+    currency: "EUR",
+    grossAmountMinor: 5500,
+    commissionAmountMinor: 1100,
   });
   expect(rpc).toHaveBeenCalledWith("record_initial_finance_records", expect.any(Object));
 
@@ -55,8 +108,17 @@ test("records one snapshot and exactly three initial ledger entries", async () =
     gross_amount_minor: 5500,
     commission_rate_bps: 2000,
     commission_amount_minor: 1100,
-    partner_amount_minor: 4400,
+    partner_amount_minor: 5500, // Phase 4B: supplier payable = full gross, not 4400
     is_test: true,
+    // Slice 3: partner is now resolved (no longer hard-coded null).
+    partner_id: "partner_default",
+  });
+  const snapshotMetadata = args.p_snapshot.metadata as Record<string, unknown>;
+  expect(snapshotMetadata).toMatchObject({
+    partnerId: "partner_default",
+    partnerCode: "residentas-default",
+    commissionRateBps: 2000,
+    commissionSource: "partner:residentas-default:default_commission_bps",
   });
   expect(args.p_ledger_entries).toHaveLength(3);
   expect(args.p_ledger_entries.map((entry: { event_type: string }) => entry.event_type)).toEqual([
@@ -67,36 +129,42 @@ test("records one snapshot and exactly three initial ledger entries", async () =
 });
 
 test("returns an existing snapshot result without requiring duplicate ledger writes", async () => {
-  const { client } = supabaseRpc({
-    snapshot_id: "snap_existing",
-    snapshot_created: false,
-    ledger_entries_created: 0,
+  const { client } = financeClient({
+    rpcResult: { snapshot_id: "snap_existing", snapshot_created: false, ledger_entries_created: 0 },
   });
 
   await expect(recordInitialFinanceForPaidBooking(client as never, INPUT)).resolves.toEqual({
     snapshotId: "snap_existing",
     snapshotCreated: false,
     ledgerEntriesCreated: 0,
+    partnerId: "partner_default",
+    bookingRef: "RES-FIN123",
+    currency: "EUR",
+    grossAmountMinor: 5500,
+    commissionAmountMinor: 1100,
   });
 });
 
 test("fails safely when required trusted payment identifiers are missing", async () => {
-  const { client } = supabaseRpc();
+  const { client } = financeClient();
 
   await expect(
     recordInitialFinanceForPaidBooking(client as never, { ...INPUT, paymentIntentId: "" }),
   ).rejects.toThrow(/paymentIntentId/i);
 });
 
-test("surfaces database failures so Stripe can retry", async () => {
-  const rpc = vi.fn(async (name: string, args: FinanceRpcArgs) => {
-    void name;
-    void args;
-    return {
-      data: null,
-      error: { message: "db unavailable" },
-    };
-  });
+test("rejects a booking with no resolvable partner mapping", async () => {
+  const { client } = financeClient({ mappings: [] });
 
-  await expect(recordInitialFinanceForPaidBooking({ rpc } as never, INPUT)).rejects.toThrow(/db unavailable/i);
+  await expect(recordInitialFinanceForPaidBooking(client as never, INPUT)).rejects.toThrow(
+    /partner mapping/i,
+  );
+});
+
+test("surfaces database failures so Stripe can retry", async () => {
+  const { client } = financeClient({ rpcError: { message: "db unavailable" } });
+
+  await expect(recordInitialFinanceForPaidBooking(client as never, INPUT)).rejects.toThrow(
+    /db unavailable/i,
+  );
 });
